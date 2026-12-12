@@ -16,7 +16,9 @@
   if (!covariate_lag %in% c(0,1)) stop("covariate_lag must be 0 or 1")
   if (is.null(cluster)) cluster <- unit
   f <- data[order(data[[unit]], data[[time]]), , drop=FALSE]
-  f$.row <- seq_len(nrow(f))
+  row_index <- ".lpdid_row"
+  while(row_index %in% names(f))row_index <- paste0(row_index,"_")
+  f[[row_index]] <- seq_len(nrow(f))
   f$.u <- f[[unit]]; f$.t <- f[[time]]; f$.c <- f[[cluster]]
   if (anyNA(f[c(unit,time,cluster)]) || any(!is.finite(f$.t)) ||
       any(f$.t != floor(f$.t))) stop("nonmissing IDs and integer period time required")
@@ -36,13 +38,13 @@
   at <- function(ff,col,h) {
     label <- as.character(h)
     if(is.null(index_cache[[label]])) index_cache[[label]] <- match(key(f$.u,f$.t+h),key(f$.u,f$.t))
-    index <- index_cache[[label]][ff$.row]
+    index <- index_cache[[label]][ff[[row_index]]]
     # Entire clusters contain entire panel units. Removing a cluster cannot
     # change a surviving unit's lead/lag lookup or its outcome/covariate values.
     if(col==".d") return(ifelse(is.na(index),NA_real_,as.numeric(ff$.t+h>=ff$.g)))
     slot <- paste(match(col,c(".y",covariates)),label,sep=":")
     if(is.null(value_cache[[slot]])) value_cache[[slot]] <- f[[col]][index_cache[[label]]]
-    value_cache[[slot]][ff$.row]
+    value_cache[[slot]][ff[[row_index]]]
   }
   if (!is.null(treatment)) {
     f$.d <- f[[treatment]]

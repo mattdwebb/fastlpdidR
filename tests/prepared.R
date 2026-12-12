@@ -24,3 +24,10 @@ for(weighting in c("reweighted","variance"))for(data in list(d,d[!(d$state==3 & 
   }
 }
 cat("PASS LP-DiD cached horizons, every deletion, missing unit-period and both weights\n")
+
+# New private lookup indices must not overwrite arbitrary user column names.
+named <- d;named$.row <- named$y;named$.lpdid_row <- named$x
+reference <- fit(d,"y","time",unit="id",cluster="state",gvar="g",covariates="x",event_window=c(0,2))
+renamed <- fit(named,".row","time",unit="id",cluster="state",gvar="g",covariates=".lpdid_row",event_window=c(0,2))
+eq(reference$estimate,renamed$estimate);eq(reference$native_se,renamed$native_se)
+cat("PASS collision-free private panel lookup field\n")

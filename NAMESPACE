@@ -1,2 +1,4 @@
 export(fit)
+export(prepare_lpdid)
+export(evaluate_lpdid)
 importFrom(stats,ave,pnorm,pt)

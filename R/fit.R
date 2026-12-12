@@ -1,8 +1,9 @@
 # Native R implementation. Oracle provenance and limitations are in VALIDATION.md.
-fit <- function(data, y, time, unit=NULL, gvar=NULL, treatment=NULL,
+.lpdid_fit_impl <- function(data, y, time, unit=NULL, gvar=NULL, treatment=NULL,
                 cluster=NULL, covariates=NULL, event_window=NULL,
                 data_mode="auto", weighting="reweighted", covariate_lag=1L,
-                inference="native", assignments=NULL, reps=99L, seed=0L, null=0, ...) {
+                inference="native", assignments=NULL, reps=99L, seed=0L, null=0,
+                .prepare_only=FALSE, ...) {
   if (length(list(...))) stop("unsupported options")
   if (null!=0) stop("UNSUPPORTED: only null=0; nonzero sharp-null adjustment is not implemented")
   if (!data_mode %in% c("auto", "panel", "rcs")) stop("invalid data_mode")
@@ -15,6 +16,9 @@ fit <- function(data, y, time, unit=NULL, gvar=NULL, treatment=NULL,
   if (!covariate_lag %in% c(0,1)) stop("covariate_lag must be 0 or 1")
   if (is.null(cluster)) cluster <- unit
   f <- data[order(data[[unit]], data[[time]]), , drop=FALSE]
+  row_index <- ".lpdid_row"
+  while(row_index %in% names(f))row_index <- paste0(row_index,"_")
+  f[[row_index]] <- seq_len(nrow(f))
   f$.u <- f[[unit]]; f$.t <- f[[time]]; f$.c <- f[[cluster]]
   if (anyNA(f[c(unit,time,cluster)]) || any(!is.finite(f$.t)) ||
       any(f$.t != floor(f$.t))) stop("nonmissing IDs and integer period time required")
@@ -29,7 +33,19 @@ fit <- function(data, y, time, unit=NULL, gvar=NULL, treatment=NULL,
     if (any(vapply(split(f$.g,f$.u),function(v) length(unique(v))!=1,logical(1))))
       stop("gvar must be constant within unit")
   }
-  at <- function(ff,col,h) ff[[col]][match(key(ff$.u,ff$.t+h),key(ff$.u,ff$.t))]
+  index_cache <- new.env(parent=emptyenv())
+  value_cache <- new.env(parent=emptyenv())
+  at <- function(ff,col,h) {
+    label <- as.character(h)
+    if(is.null(index_cache[[label]])) index_cache[[label]] <- match(key(f$.u,f$.t+h),key(f$.u,f$.t))
+    index <- index_cache[[label]][ff[[row_index]]]
+    # Entire clusters contain entire panel units. Removing a cluster cannot
+    # change a surviving unit's lead/lag lookup or its outcome/covariate values.
+    if(col==".d") return(ifelse(is.na(index),NA_real_,as.numeric(ff$.t+h>=ff$.g)))
+    slot <- paste(match(col,c(".y",covariates)),label,sep=":")
+    if(is.null(value_cache[[slot]])) value_cache[[slot]] <- f[[col]][index_cache[[label]]]
+    value_cache[[slot]][ff[[row_index]]]
+  }
   if (!is.null(treatment)) {
     f$.d <- f[[treatment]]
     if (anyNA(f$.d) || any(!f$.d %in% c(0,1))) stop("binary nonmissing treatment required")
@@ -48,7 +64,7 @@ fit <- function(data, y, time, unit=NULL, gvar=NULL, treatment=NULL,
     }
   } else f$.d <- as.numeric(f$.t>=f$.g)
   f$.y <- as.numeric(f[[y]])
-  regress <- function(ff, hh) {
+  regress <- function(ff, hh, native=TRUE) {
     z <- rowMeans(vapply(hh,function(h) at(ff,".y",h),numeric(nrow(ff)))) - at(ff,".y",-1)
     d <- ff$.d-at(ff,".d",-1)
     clean <- (d==1 | at(ff,".d",max(0,hh))==0)
@@ -69,7 +85,7 @@ fit <- function(data, y, time, unit=NULL, gvar=NULL, treatment=NULL,
       if(qr(X0)$rank<ncol(X0)) stop("IDENTIFICATION_FAILURE: singular control regression")
       B <- solve(crossprod(X0)); b <- B %*% crossprod(X0,z[d==0])
       r <- as.vector(z-X%*%b); est <- mean(r[d==1]); m <- colMeans(X[d==1,,drop=FALSE])
-      score <- (d*(r-est)-(1-d)*r*as.vector(X%*%B%*%m)*sum(d))/sum(d)
+      if(native) score <- (d*(r-est)-(1-d)*r*as.vector(X%*%B%*%m)*sum(d))/sum(d)
       correction <- 1; df <- NA_real_; convention <- "RA unconditional CR0"
     } else {
       X <- cbind(d,fe,x); w <- rep(1,N)
@@ -77,12 +93,13 @@ fit <- function(data, y, time, unit=NULL, gvar=NULL, treatment=NULL,
       K <- qr(X)$rank
       if(K<ncol(X)) stop("IDENTIFICATION_FAILURE: singular LP regression")
       B <- solve(crossprod(X,w*X)); b <- B%*%crossprod(X,w*z)
-      est <- b[1]; score <- as.vector(X%*%B[,1])*w*as.vector(z-X%*%b)
+      est <- b[1]
+      if(native) score <- as.vector(X%*%B[,1])*w*as.vector(z-X%*%b)
       correction <- if(G>1 && N>K) G/(G-1)*(N-1)/(N-K) else NA_real_
       df <- G-1; convention <- "cluster CR1: G/(G-1)*(N-1)/(N-K), time FE counted"
     }
-    cs <- rowsum(score,cl,reorder=FALSE)
-    se <- if(G>1) sqrt(correction*sum(cs^2)) else NA_real_
+    if(native) cs <- rowsum(score,cl,reorder=FALSE)
+    se <- if(native && G>1) sqrt(correction*sum(cs^2)) else NA_real_
     p <- if(!is.finite(se) || se==0) NA_real_ else if(is.na(df)) 2*pnorm(-abs(est/se)) else 2*pt(-abs(est/se),df)
     list(estimate=as.numeric(est),native_se=se,native_df=df,native_p=p,
          native_vce=convention,native_validation="official lpdid 1.1.0 deterministic fixture; not full certification",nobs=N,
@@ -90,7 +107,10 @@ fit <- function(data, y, time, unit=NULL, gvar=NULL, treatment=NULL,
          support_times=sort(unique(tt)),estimation_clusters=sort(unique(cl)))
   }
   post <- seq(max(0,event_window[1]),event_window[2])
-  point <- function(ff) regress(ff,post)
+  point <- function(ff,native=TRUE) regress(ff,post,native)
+  if(.prepare_only) return(structure(list(data=f,point=point,regress=regress,
+    weighting=weighting,event_window=event_window,pooled_horizons=post,
+    covariates=covariates,covariate_lag=covariate_lag),class="prepared_lpdid"))
   out <- point(f)
   out$status <- "PASS"; out$estimator <- "lpdid"; out$data_mode <- "panel"
   out$weighting <- weighting; out$event_window <- event_window; out$pooled_horizons <- post
@@ -105,9 +125,9 @@ fit <- function(data, y, time, unit=NULL, gvar=NULL, treatment=NULL,
   if(any(!inference %in% c("point","native","jackknife","ri_beta","ri_t_native"))) stop("unknown inference")
   clusters <- sort(unique(f$.c))
   jk <- function(ff) {
-    full <- point(ff)
+    full <- point(ff,FALSE)
     vals <- vapply(clusters,function(g) {
-      reduced <- point(ff[ff$.c!=g,,drop=FALSE])
+      reduced <- point(ff[ff$.c!=g,,drop=FALSE],FALSE)
       reduced$estimate
     },numeric(1))
     G <- length(vals); se <- sqrt((G-1)/G*sum((vals-mean(vals))^2))
@@ -149,7 +169,7 @@ fit <- function(data, y, time, unit=NULL, gvar=NULL, treatment=NULL,
     draws <- numeric(nrow(assignments)); tn <- draws
     for(i in seq_len(nrow(assignments))) {
       ff <- f; ff$.g <- assignments[i,match(ff$.c,clusters)]; ff$.d <- as.numeric(ff$.t>=ff$.g)
-      pr <- point(ff); draws[i] <- pr$estimate-null
+      pr <- point(ff,"ri_t_native" %in% inference); draws[i] <- pr$estimate-null
       if("ri_t_native" %in% inference) {
         if(!is.finite(pr$native_se) || pr$native_se<=.Machine$double.eps) stop("invalid randomized native variance")
         tn[i]<-draws[i]/pr$native_se
